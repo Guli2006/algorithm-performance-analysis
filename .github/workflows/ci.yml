@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build C++ (Release, -Wall -Wextra)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: C++ tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: C++ benchmark smoke test
+        run: ./build/benchmark --quick > /tmp/cpp_quick.csv
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Python tests
+        run: pytest -q
+
+      - name: Python benchmark smoke test
+        run: python python/benchmark.py --quick --out /tmp/py_quick.csv
