@@ -23,6 +23,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+import matplotlib.ticker  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
@@ -52,6 +53,19 @@ EXPECTED = {
     ("bfs", "*"): "n",
     ("dfs_iterative", "*"): "n",
     ("connected_components", "*"): "n",
+    # Weighted shortest paths; n = V + E.
+    ("dijkstra_heap", "*"): "n log n",            # O((V + E) log V)
+    ("dijkstra_array", "random_sparse"): "n^2",   # O(V^2) and V = n / 5
+    ("dijkstra_array", "dense"): "n",             # O(V^2) = O(E) when E ~ V^2 / 2
+    # Bellman–Ford is O(V E) in the worst case, but it stops after the first
+    # pass without a relaxation: (#passes - 1) = the largest number of edges
+    # on a shortest path, which is O(log V) on random graphs -> O(E log V).
+    ("bellman_ford", "random_sparse"): "n log n",
+    ("bellman_ford", "dense"): "n log n",
+    ("bellman_ford", "worst_case_chain"): "n^2",  # V - 1 passes over E ~ 4V edges
+    # Max flow on unit-capacity bipartite networks (maximum matching).
+    ("dinic", "*"): "n^1.5",                      # O(E sqrt V) (Hopcroft–Karp bound)
+    ("edmonds_karp", "*"): "n^2",                 # ~V/2 augmenting paths x O(E) BFS
 }
 
 MODELS = {
@@ -60,8 +74,16 @@ MODELS = {
     "log n": lambda n: np.log2(n),
     "n": lambda n: n,
     "n log n": lambda n: n * np.log2(n),
+    "n^1.5": lambda n: n**1.5,
     "n^2": lambda n: n**2,
 }
+
+CANDIDATES = {
+    "searching": ["1", "log log n", "log n", "n"],
+    "shortest_path": ["n", "n log n", "n^1.5", "n^2"],
+    "max_flow": ["n", "n log n", "n^1.5", "n^2"],
+}
+DEFAULT_CANDIDATES = ["n", "n log n", "n^2"]
 
 
 # Language-specific overrides.
@@ -130,7 +152,7 @@ def fit_table(df: pd.DataFrame) -> pd.DataFrame:
         n = g["n"].to_numpy(dtype=float)
         t = g["time_ns"].to_numpy(dtype=float).clip(min=1)
         slope = np.polyfit(np.log(n), np.log(t), 1)[0]
-        cands = ["1", "log log n", "log n", "n"] if cat == "searching" else ["n", "n log n", "n^2"]
+        cands = CANDIDATES.get(cat, DEFAULT_CANDIDATES)
         exp = expected_class(alg, inp, lang)
         best, status = verdict(model_errors(n, t, cands), exp, slope)
         rows.append({
@@ -238,6 +260,87 @@ def plot_speedup(df: pd.DataFrame) -> None:
     plt.close(fig)
 
 
+def plot_shortest_paths(df: pd.DataFrame) -> None:
+    sub = df[(df.language == "C++") & (df.category == "shortest_path")]
+    if sub.empty:
+        return
+    inputs = [("random_sparse", "random sparse (E = 4V)"), ("dense", "dense (E ≈ V²/2)"),
+              ("worst_case_chain", "Bellman–Ford worst case")]
+    colors = {"dijkstra_heap": "#00798c", "dijkstra_array": "#edae49", "bellman_ford": "#d1495b"}
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.6), sharey=True)
+    for ax, (inp, title) in zip(axes, inputs):
+        for alg, g in sub[sub.input == inp].groupby("algorithm"):
+            g = g.sort_values("n")
+            ax.loglog(g.n, g.time_ns / 1e6, marker="o", ms=4, label=alg, color=colors.get(alg))
+        ax.set_title(title)
+        ax.set_xlabel("V + E")
+        ax.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+        ax.grid(True, which="both", alpha=0.3)
+        ax.legend(fontsize=8)
+    axes[0].set_ylabel("time (ms, log scale)")
+    fig.suptitle("C++ single-source shortest paths (median of 5 runs)")
+    fig.tight_layout()
+    fig.savefig(PLOTS / "shortest_paths.png", dpi=130)
+    plt.close(fig)
+
+
+def load_counters() -> pd.DataFrame:
+    frames = []
+    for lang, fname in [("C++", "cpp_counters.csv"), ("Python", "python_counters.csv")]:
+        p = RESULTS / fname
+        if p.exists():
+            d = pd.read_csv(p)
+            d["language"] = lang
+            frames.append(d)
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def plot_max_flow_and_counts(df: pd.DataFrame, cnt: pd.DataFrame) -> None:
+    flow = df[df.category == "max_flow"]
+    if flow.empty or cnt.empty:
+        return
+    fig, axes = plt.subplots(1, 3, figsize=(17, 4.6))
+    ax = axes[0]
+    for (lang, alg), g in flow.groupby(["language", "algorithm"]):
+        g = g.sort_values("n")
+        ax.loglog(g.n, g.time_ns / 1e6, marker="o" if lang == "C++" else "s", ms=4,
+                  ls="-" if lang == "C++" else "--", label=f"{alg} ({lang})")
+    ax.set_xlabel("V + E of the flow network")
+    ax.set_ylabel("time (ms, log scale)")
+    ax.set_title("Maximum bipartite matching as max flow")
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=8)
+
+    c = cnt[cnt.language == "C++"]
+    ax = axes[1]
+    for inp, g in c[(c.algorithm == "bellman_ford")].groupby("input"):
+        g = g.sort_values("vertices")
+        ax.loglog(g.vertices, g.value, marker="o", ms=4, label=f"Bellman–Ford, {inp.replace('_', ' ')}")
+    v = np.array(sorted(c[c.algorithm == "bellman_ford"].vertices.unique()), dtype=float)
+    ax.loglog(v, v - 1, "k:", lw=1, label="V − 1 (textbook bound)")
+    ax.loglog(v, np.log2(v), "k--", lw=1, label="log₂ V")
+    ax.set_xlabel("V")
+    ax.set_ylabel("passes over the edge list")
+    ax.set_title("Bellman–Ford: passes actually needed")
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=8)
+
+    ax = axes[2]
+    d = c[c.algorithm == "dinic"].sort_values("vertices")
+    e = c[c.algorithm == "edmonds_karp"].sort_values("vertices")
+    ax.loglog(d.vertices, d.value, marker="o", ms=4, label="Dinic: phases")
+    ax.loglog(d.vertices, 2 * np.sqrt(d.vertices), "k--", lw=1, label="2√V (bound on phases)")
+    ax.loglog(e.vertices, e.value, marker="s", ms=4, label="Edmonds–Karp: augmenting paths")
+    ax.set_xlabel("V")
+    ax.set_ylabel("count")
+    ax.set_title("Max flow: phases vs. augmenting paths")
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(PLOTS / "max_flow_and_counts.png", dpi=130)
+    plt.close(fig)
+
+
 def main() -> None:
     PLOTS.mkdir(exist_ok=True)
     df = load()
@@ -249,6 +352,8 @@ def main() -> None:
     plot_searching(df)
     plot_graph(df)
     plot_speedup(df)
+    plot_shortest_paths(df)
+    plot_max_flow_and_counts(df, load_counters())
     print(table.verdict.value_counts().to_string())
     print(table[~table.verdict.str.startswith("✅")].to_string(index=False))
 

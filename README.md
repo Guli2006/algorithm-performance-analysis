@@ -4,8 +4,8 @@
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue) ![Python](https://img.shields.io/badge/Python-3.10%2B-blue) ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
 Does the measured runtime of classical algorithms actually follow their textbook
-Big-O class? This project implements sorting, searching and graph-traversal
-algorithms in **C++** and **Python**, benchmarks them on inputs of growing size
+Big-O class? This project implements sorting, searching, graph-traversal,
+shortest-path and maximum-flow algorithms in **C++** and **Python**, benchmarks them on inputs of growing size
 and different distributions, and then **fits complexity models to the
 measurements** to check theory against practice.
 
@@ -18,9 +18,11 @@ measurements** to check theory against practice.
 | Sorting | insertion, selection, merge, quick, heap, counting, radix (LSD, base 256), `std::sort` / Timsort | random, sorted, reversed, nearly sorted, few unique values |
 | Searching | linear, binary, interpolation, exponential | uniformly spaced sorted array |
 | Graphs | BFS, iterative DFS, connected components, topological sort (Kahn) | sparse random graphs G(n, m = 4n) |
+| Shortest paths | Dijkstra (binary heap), Dijkstra (O(V²) array), Bellman–Ford with early exit | random sparse, dense (E ≈ V²/2), Bellman–Ford worst case |
+| Maximum flow | Edmonds–Karp, Dinic (level graph + blocking flow) | unit-capacity bipartite matching networks |
 
 ```
-cpp/include/        header-only C++17 implementations (sorting, searching, graph)
+cpp/include/        header-only C++17 implementations (sorting, searching, graph, paths_flows)
 cpp/src/            benchmark driver -> CSV
 cpp/tests/          C++ correctness tests (vs std::sort, cross-checks)
 python/algorithms/  the same algorithms in pure Python
@@ -41,9 +43,12 @@ plots/              figures used below
 
 ## Results
 
-**61 of 80** measured series match their textbook class exactly, **12** are
+**70 of 100** measured series match their textbook class exactly, **17** are
 statistically indistinguishable from it (n vs n log n over this range), and
-**7** deviate. The deviations are the most interesting part; see below.
+**13** deviate. The deviations are the most interesting part; see below.
+For shortest paths and max flow the benchmark also **counts operations**
+(Bellman–Ford passes, Dinic phases, augmenting paths), so work and time can be
+separated.
 Full table: [`results/complexity_fit.md`](results/complexity_fit.md).
 
 ### Sorting
@@ -76,6 +81,48 @@ cost of each operation**. In a random graph, neighbours are scattered across mem
 Once the adjacency lists outgrow the CPU caches (here 4 MiB L2), almost every
 neighbour access becomes a cache miss. The RAM model behind Big-O assumes every memory access costs the same, and this experiment shows where that assumption breaks.
 
+### Shortest paths: Bellman–Ford is far better than its bound on random graphs
+
+![Shortest paths](plots/shortest_paths.png)
+
+Here `n` = V + E. All three algorithms are checked against Floyd–Warshall on
+200 random graphs, and Bellman–Ford's negative-cycle detection is tested.
+
+* **Bellman–Ford is O(V·E) in the worst case, but it stops after the first pass
+  without an update.** The number of passes is one more than the largest number
+  of edges on a shortest path. On random sparse graphs that is about log₂ V:
+  **18 passes for V ≈ 1 M**, where the bound allows a million. As a result it
+  runs as fast as Dijkstra there (1.1 s vs 1.0 s at V + E = 5.2 M).
+* The bound is still real. On a graph built so that every pass settles only one
+  more vertex (the shortest-path tree runs against the scan order) it needs
+  exactly **V − 1 passes**: slope 2.44, and 629 ms against Dijkstra's 0.9 ms
+  at V + E ≈ 41 000.
+* The **O(V²) array Dijkstra** is quadratic on sparse graphs (slope 2.4), but on
+  dense graphs V² = Θ(E), so it is linear in the input size. Even there the heap
+  version stays slightly faster (19 ms vs 30 ms at E ≈ 8.4 M): with lazy deletion
+  most heap operations are cheap pushes.
+* Dijkstra (heap) and Bellman–Ford on sparse graphs show slopes 1.35–1.39 instead
+  of ≈ 1.1: the same cache effect as BFS/DFS above, plus Bellman–Ford's slowly
+  growing pass count (11 → 18).
+
+### Maximum flow: matching the bound for the wrong reason
+
+![Max flow and counts](plots/max_flow_and_counts.png)
+
+Maximum bipartite matching as a unit-capacity flow network (L vertices per side,
+3 random neighbours each). Both algorithms are checked against a brute-force
+minimum cut (max-flow = min-cut) on 300 small networks.
+
+* **Edmonds–Karp** finds one augmenting path per BFS, so it needs as many paths
+  as the matching size (≈ 0.94·L, orange line in the right panel): Θ(V·E)
+  work, fitted slope 2.7 in C++ (≈ n², plus cache effects).
+* **Dinic** fits the Hopcroft–Karp bound O(E·√V) almost exactly (slope 1.56),
+  but the operation counts show the fit is a coincidence: the number of
+  phases stays at **7–11** while 2√V grows from 64 to 1 000, and each phase
+  scans each arc about once (measured). The work is ≈ 10·E; the extra growth
+  in time is again the memory hierarchy. A good fit to a Big-O curve does not
+  prove the mechanism behind it — counting operations does.
+
 ### C++ vs Python
 
 ![C++ vs Python](plots/cpp_vs_python.png)
@@ -98,12 +145,13 @@ in expectation for every input. Correctness tests alone would not have caught th
 # C++ (Release build, -Wall -Wextra -Wpedantic)
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ctest --test-dir build                      # correctness tests
-./build/benchmark > results/cpp_benchmark.csv   # ~1 min
+./build/benchmark --counters results/cpp_counters.csv > results/cpp_benchmark.csv   # ~3 min
+# only some parts: ./build/benchmark --section shortest_path --section max_flow
 
 # Python
 pip install -r requirements.txt
 pytest -q
-python python/benchmark.py                  # a few minutes
+python python/benchmark.py --counters results/python_counters.csv   # a few minutes
 
 # Analysis + figures
 python analysis/analyze.py
@@ -117,6 +165,8 @@ Absolute times will differ on other machines; slopes and fitted classes should n
 * Count cache misses directly with `perf stat` to confirm the graph-traversal explanation.
 * Relabel vertices in BFS order (better locality) and measure the speed-up.
 * Add adversarial "median-of-three killer" inputs for the C++ quicksort.
+* Compare Dijkstra with a radix heap / Dial's buckets for small integer weights.
+* Push–relabel max flow, and worst-case networks for Dinic.
 
 ## License
 

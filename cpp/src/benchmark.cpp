@@ -9,9 +9,15 @@
 //
 //   ./benchmark            # full run (takes a few minutes)
 //   ./benchmark --quick    # small sizes, for CI / smoke testing
+//   ./benchmark --section shortest_path --section max_flow   # only some parts
+//   ./benchmark --counters results/cpp_counters.csv          # also write operation counts
+//
+// Sections: sorting, searching, graph, shortest_path, max_flow.
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <fstream>
+#include <set>
 #include <functional>
 #include <iostream>
 #include <random>
@@ -19,6 +25,7 @@
 #include <vector>
 
 #include "graph.hpp"
+#include "paths_flows.hpp"
 #include "searching.hpp"
 #include "sorting.hpp"
 
@@ -71,13 +78,31 @@ void emit(const char* cat, const std::string& alg, const std::string& input,
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool quick = argc > 1 && std::strcmp(argv[1], "--quick") == 0;
+    bool quick = false;
+    std::set<std::string> sections;
+    std::string counters_path;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--quick") == 0) quick = true;
+        else if (std::strcmp(argv[i], "--section") == 0 && i + 1 < argc) sections.insert(argv[++i]);
+        else if (std::strcmp(argv[i], "--counters") == 0 && i + 1 < argc) counters_path = argv[++i];
+        else {
+            std::cerr << "unknown argument " << argv[i] << '\n';
+            return 2;
+        }
+    }
+    auto want = [&](const char* s) { return sections.empty() || sections.count(s) > 0; };
+    std::ofstream counters;
+    if (!counters_path.empty()) {
+        counters.open(counters_path);
+        counters << "algorithm,input,vertices,n,counter,value\n";
+    }
     const int reps = quick ? 3 : 5;
     std::mt19937 rng(42);  // fixed seed: results are reproducible
 
     std::cout << "category,algorithm,input,n,time_ns\n";
 
     // ---------------------------------------------------------------- sorting
+    if (want("sorting")) {
     struct SortAlg {
         std::string name;
         std::function<void(std::vector<int>&)> fn;
@@ -115,7 +140,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    }
+
     // -------------------------------------------------------------- searching
+    if (want("searching")) {
     // Time per query, averaged over many queries (half hits, half misses).
     struct SearchAlg {
         std::string name;
@@ -150,7 +178,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    }
+
     // ----------------------------------------------------------------- graphs
+    if (want("graph")) {
     // Sparse random graphs with average degree 8 (m = 4n).
     const std::size_t graph_cap = quick ? 16384 : (1u << 20);
     for (std::size_t n = 1024; n <= graph_cap; n *= 2) {
@@ -167,6 +198,75 @@ int main(int argc, char** argv) {
         emit("graph", "bfs", "random_sparse", size, median(bfs_t));
         emit("graph", "dfs_iterative", "random_sparse", size, median(dfs_t));
         emit("graph", "connected_components", "random_sparse", size, median(cc_t));
+    }
+    }
+
+    // --------------------------------------------------------- shortest paths
+    // "n" in the CSV is again V + E. Bellman–Ford also reports how many passes
+    // over the edges it needed before nothing changed.
+    if (want("shortest_path")) {
+        auto run_sp = [&](const algo::WGraph& g, const std::string& input, bool with_array,
+                          bool with_bf) {
+            const std::size_t size = static_cast<std::size_t>(g.n + g.edge_count());
+            std::vector<double> th, ta, tb;
+            int rounds = 0;
+            for (int r = 0; r < reps; ++r) {
+                th.push_back(time_ns([&] { g_sink += algo::dijkstra_heap(g, 0).back(); }));
+                if (with_array) ta.push_back(time_ns([&] { g_sink += algo::dijkstra_array(g, 0).back(); }));
+                if (with_bf) tb.push_back(time_ns([&] { g_sink += algo::bellman_ford(g, 0, &rounds).back(); }));
+            }
+            emit("shortest_path", "dijkstra_heap", input, size, median(th));
+            if (with_array) emit("shortest_path", "dijkstra_array", input, size, median(ta));
+            if (with_bf) {
+                emit("shortest_path", "bellman_ford", input, size, median(tb));
+                if (counters.is_open())
+                    counters << "bellman_ford," << input << ',' << g.n << ',' << size << ",rounds," << rounds << '\n';
+            }
+        };
+        const int sp_cap = quick ? 16384 : (1 << 20);
+        const int array_cap = quick ? 4096 : (1 << 14);
+        for (int n = 1024; n <= sp_cap; n *= 2)
+            run_sp(algo::random_weighted_graph(n, 4LL * n, static_cast<unsigned>(n)), "random_sparse",
+                   n <= array_cap, true);
+        const int dense_cap = quick ? 512 : 4096;
+        for (int n = 128; n <= dense_cap; n *= 2)
+            run_sp(algo::dense_weighted_graph(n, 0.5, static_cast<unsigned>(n)), "dense", true, true);
+        const int chain_cap = quick ? 1024 : 8192;
+        for (int n = 256; n <= chain_cap; n *= 2)
+            run_sp(algo::bellman_ford_worst_case(n, static_cast<unsigned>(n)), "worst_case_chain", false, true);
+    }
+
+    // --------------------------------------------------------------- max flow
+    // Unit-capacity bipartite matching networks, L vertices per side, 3 random
+    // neighbours per left vertex. "n" = V + E of the flow network.
+    if (want("max_flow")) {
+        const int dinic_cap = quick ? 4096 : (1 << 17);
+        const int ek_cap = quick ? 2048 : (1 << 14);
+        for (int L = 512; L <= dinic_cap; L *= 2) {
+            auto f = algo::bipartite_matching_network(L, 3, static_cast<unsigned>(L));
+            const int s = 0, t = 2 * L + 1;
+            const std::size_t size = static_cast<std::size_t>(f.n + f.arc_count());
+            std::vector<double> td, te;
+            long long phases = 0, paths = 0, flow_d = 0, flow_e = -1;
+            for (int r = 0; r < reps; ++r) {
+                td.push_back(time_ns([&] { flow_d = algo::dinic(f, s, t, &phases); }));
+                if (L <= ek_cap) te.push_back(time_ns([&] { flow_e = algo::edmonds_karp(f, s, t, &paths); }));
+            }
+            if (L <= ek_cap && flow_d != flow_e) {
+                std::cerr << "BUG: Dinic and Edmonds-Karp disagree\n";
+                return 1;
+            }
+            g_sink += flow_d;
+            emit("max_flow", "dinic", "bipartite_matching", size, median(td));
+            if (counters.is_open())
+                counters << "dinic,bipartite_matching," << f.n << ',' << size << ",phases," << phases << '\n';
+            if (L <= ek_cap) {
+                emit("max_flow", "edmonds_karp", "bipartite_matching", size, median(te));
+                if (counters.is_open())
+                    counters << "edmonds_karp,bipartite_matching," << f.n << ',' << size
+                             << ",augmenting_paths," << paths << '\n';
+            }
+        }
     }
 
     return 0;
